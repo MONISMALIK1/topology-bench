@@ -1,12 +1,16 @@
 """Turn JSONL run records into comparison tables.
 
-Intervals: with one run per task, a Wilson interval over runs. With repeats, runs of
-the same task are not independent, so the interval comes from a bootstrap over tasks.
-The "vs single" column is a paired comparison on the tasks both topologies ran.
+Intervals: Wilson intervals. With repeats, runs of the same task are not independent,
+so the interval treats each task as one trial (successes = sum of per-task success rates).
+
+The "vs single" column is a paired test on the tasks both topologies ran: an exact
+sign test (McNemar) when each task ran once, and a sign-flip permutation test on the
+per-task differences when tasks were repeated.
 """
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import random
@@ -16,12 +20,13 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 Z_95 = 1.959964
-BOOTSTRAP_SAMPLES = 2000
+EXACT_PERMUTATION_LIMIT = 16  # up to 2**16 sign assignments are enumerated exactly
+PERMUTATION_SAMPLES = 20000
 Record = dict[str, Any]
 
 
-def wilson_interval(successes: int, n: int, z: float = Z_95) -> tuple[float, float]:
-    """Wilson score interval for a binomial proportion. (0, 0) when n is 0."""
+def wilson_interval(successes: float, n: int, z: float = Z_95) -> tuple[float, float]:
+    """Wilson score interval for a proportion. (0, 0) when n is 0."""
     if n == 0:
         return (0.0, 0.0)
     p = successes / n
@@ -31,14 +36,33 @@ def wilson_interval(successes: int, n: int, z: float = Z_95) -> tuple[float, flo
     return (max(0.0, centre - half), min(1.0, centre + half))
 
 
-def bootstrap_mean_interval(values: list[float], samples: int = BOOTSTRAP_SAMPLES, seed: int = 0) -> tuple[float, float]:
-    """95% percentile bootstrap interval for the mean of `values` (one value per task)."""
-    if not values:
-        return (0.0, 0.0)
+def sign_test_p(wins: int, losses: int) -> float:
+    """Exact two-sided sign test (McNemar's exact test) on the tasks where results differ."""
+    n = wins + losses
+    if n == 0:
+        return 1.0
+    tail = sum(math.comb(n, i) for i in range(min(wins, losses) + 1)) / 2 ** n
+    return min(1.0, 2 * tail)
+
+
+def sign_flip_p(diffs: list[float], seed: int = 0) -> float:
+    """Two-sided sign-flip permutation test that the mean paired difference is 0.
+
+    Exact for up to EXACT_PERMUTATION_LIMIT non-zero differences, Monte Carlo beyond."""
+    nonzero = [d for d in diffs if abs(d) > 1e-12]
+    if not nonzero:
+        return 1.0
+    if all(abs(abs(d) - 1) < 1e-12 for d in nonzero):
+        return sign_test_p(sum(d > 0 for d in nonzero), sum(d < 0 for d in nonzero))
+    observed = abs(sum(nonzero)) - 1e-9
+    if len(nonzero) <= EXACT_PERMUTATION_LIMIT:
+        signs = itertools.product((1, -1), repeat=len(nonzero))
+        hits = sum(abs(sum(s * d for s, d in zip(sign, nonzero))) >= observed for sign in signs)
+        return hits / 2 ** len(nonzero)
     rng = random.Random(seed)
-    k = len(values)
-    means = sorted(sum(rng.choices(values, k=k)) / k for _ in range(samples))
-    return (means[int(0.025 * samples)], means[min(samples - 1, int(0.975 * samples))])
+    hits = sum(abs(sum(d if rng.random() < 0.5 else -d for d in nonzero)) >= observed
+               for _ in range(PERMUTATION_SAMPLES))
+    return (hits + 1) / (PERMUTATION_SAMPLES + 1)
 
 
 def group_by(records: Iterable[Record], key: Callable[[Record], Any]) -> dict[Any, list[Record]]:
@@ -48,8 +72,13 @@ def group_by(records: Iterable[Record], key: Callable[[Record], Any]) -> dict[An
     return groups
 
 
+def task_key(record: Record) -> str:
+    """Tasks are identified by their prompt hash when present, so equal ids with different prompts never pool."""
+    return record.get("prompt_sha256") or record["task_id"]
+
+
 def per_task_success(rows: list[Record]) -> dict[str, float]:
-    return {task: sum(bool(r["correct"]) for r in rs) / len(rs) for task, rs in group_by(rows, lambda r: r["task_id"]).items()}
+    return {task: sum(bool(r["correct"]) for r in rs) / len(rs) for task, rs in group_by(rows, task_key).items()}
 
 
 def load_records(path: Path) -> list[Record]:
@@ -64,10 +93,16 @@ def load_records(path: Path) -> list[Record]:
     return records
 
 
+SETUP_KEYS = ("model", "effort", "seed", "per_family", "difficulties", "families", "tasks_file",
+              "max_tokens", "debate_rounds", "max_subtasks")
+
+
 def _check_single_setup(records: list[Record]) -> None:
-    setups = {(r.get("model"), r.get("effort")) for r in records}
-    if len(setups) > 1:
-        raise ValueError(f"results mix several model/effort setups {sorted(map(str, setups))}; report them separately")
+    for key in SETUP_KEYS:
+        values = {json.dumps(r.get(key)) for r in records}
+        if len(values) > 1:
+            raise ValueError(f"results mix several values of {key!r} ({', '.join(sorted(values))}); "
+                             "report each setup separately")
 
 
 def summarise(records: list[Record]) -> dict[str, dict[str, Any]]:
@@ -80,7 +115,10 @@ def summarise(records: list[Record]) -> dict[str, dict[str, Any]]:
         wins = sum(bool(r["correct"]) for r in rows)
         tasks = per_task_success(rows)
         repeated = len(tasks) < n
-        low, high = bootstrap_mean_interval(list(tasks.values())) if repeated else wilson_interval(wins, n)
+        if repeated:  # one trial per task: repeats of a task are not independent
+            low, high = wilson_interval(sum(tasks.values()), len(tasks))
+        else:
+            low, high = wilson_interval(wins, n)
         infra = sum(1 for r in rows if r.get("error_type") == "infrastructure")
         costs = [r["cost_usd"] for r in rows if r.get("cost_usd") is not None]
         total_cost = sum(costs) if len(costs) == n else None
@@ -90,7 +128,13 @@ def summarise(records: list[Record]) -> dict[str, dict[str, Any]]:
             shared = sorted(set(tasks) & set(baseline))
             diffs = [tasks[t] - baseline[t] for t in shared]
             if diffs:
-                paired = (statistics.fmean(diffs), *bootstrap_mean_interval(diffs), len(shared))
+                paired = {
+                    "mean_diff": statistics.fmean(diffs),
+                    "better": sum(d > 0 for d in diffs),
+                    "worse": sum(d < 0 for d in diffs),
+                    "p_value": sign_flip_p(diffs),
+                    "shared_tasks": len(shared),
+                }
         table[name] = {
             "n": n,
             "tasks": len(tasks),
@@ -98,12 +142,12 @@ def summarise(records: list[Record]) -> dict[str, dict[str, Any]]:
             "success_rate": wins / n,
             "ci_low": low,
             "ci_high": high,
-            "ci_method": "bootstrap over tasks" if repeated else "Wilson",
+            "ci_method": "Wilson over tasks" if repeated else "Wilson",
             "success_excl_infra": None if infra == n else wins / (n - infra),
             "errors": sum(1 for r in rows if r.get("error")),
             "infra_errors": infra,
             "refusals": sum(1 for r in rows if r.get("refused")),
-            "vs_single": paired,  # (mean difference, low, high, shared tasks)
+            "vs_single": paired,
             "mean_cost_usd": None if total_cost is None else total_cost / n,
             "cost_per_correct_usd": None if total_cost is None or wins == 0 else total_cost / wins,
             "total_cost_usd": total_cost,
@@ -123,11 +167,11 @@ def _pct(value: float | None) -> str:
     return "n/a" if value is None else f"{value:.0%}"
 
 
-def _paired(value: tuple[float, float, float, int] | None) -> str:
+def _paired(value: dict[str, Any] | None) -> str:
     if value is None:
         return "-"
-    mean, low, high, _ = value
-    return f"{mean * 100:+.0f}pp ({low * 100:+.0f} to {high * 100:+.0f})"
+    return (f"{value['mean_diff'] * 100:+.0f}pp; {value['better']} better, {value['worse']} worse; "
+            f"p={value['p_value']:.3g}")
 
 
 def render(records: list[Record]) -> str:
@@ -138,7 +182,7 @@ def render(records: list[Record]) -> str:
     lines = [f"# Topology benchmark - {setup.get('model', 'unknown')}, effort {setup.get('effort') or 'n/a'}",
              "", f"{len(records)} runs.", ""]
     lines += [
-        "| Topology | Runs | Success | 95% CI | vs single (paired, 95% CI) | Success excl. infra errors | "
+        "| Topology | Runs | Success | 95% CI | vs single (paired test) | Success excl. infra errors | "
         "Errors (infra) | Refusals | Mean cost | Cost per correct | Mean time | Median time | Calls | Tokens |",
         "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
@@ -163,8 +207,9 @@ def render(records: list[Record]) -> str:
         lines.append(f"| {family} | " + " | ".join(row) + " |")
     lines += [
         "",
-        f"Intervals: {', '.join(methods)}. To tell whether a topology beats single, read the paired "
-        "'vs single' column: if its interval includes 0, this run shows no difference.",
+        f"Intervals: {', '.join(methods)}. To tell whether a topology differs from single, read the "
+        "paired 'vs single' column: 'better' and 'worse' count tasks, and a p-value of 0.05 or more "
+        "means this run shows no difference. Overlapping intervals alone are not a test.",
         "",
     ]
     return "\n".join(lines)

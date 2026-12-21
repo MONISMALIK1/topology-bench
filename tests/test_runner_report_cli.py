@@ -156,29 +156,57 @@ class ReportTest(unittest.TestCase):
         s = report.summarise(rows)["single"]
         self.assertEqual((s["success_rate"], s["success_excl_infra"], s["infra_errors"]), (0.5, 1.0, 1))
 
-    def test_repeats_use_task_bootstrap_not_wilson(self):
+    def test_repeats_count_tasks_not_runs(self):
         # 10 tasks, each run 5 times with identical results: really 10 trials, not 50.
         rows = [row("single", f"t{i}", i < 8, repeat=r) for i in range(10) for r in range(5)]
         s = report.summarise(rows)["single"]
-        self.assertEqual(s["ci_method"], "bootstrap over tasks")
+        self.assertEqual(s["ci_method"], "Wilson over tasks")
+        self.assertAlmostEqual(s["ci_low"], report.wilson_interval(8, 10)[0])
         naive_low, naive_high = report.wilson_interval(40, 50)
         self.assertGreater(s["ci_high"] - s["ci_low"], naive_high - naive_low)
 
-    def test_paired_comparison_against_single(self):
+    def test_repeats_all_correct_interval_is_not_degenerate(self):
+        rows = [row("single", f"t{i}", True, repeat=r) for i in range(36) for r in range(3)]
+        s = report.summarise(rows)["single"]
+        self.assertLess(s["ci_low"], 0.95)  # 36 tasks cannot prove 100%
+        self.assertAlmostEqual(s["ci_low"], report.wilson_interval(36, 36)[0])
+
+    def test_paired_five_wins_is_not_significant(self):
         rows = []
         for i in range(20):
             rows.append(row("single", f"t{i}", i < 10))
             rows.append(row("debate", f"t{i}", i < 15))
-        mean, low, high, shared = report.summarise(rows)["debate"]["vs_single"]
-        self.assertAlmostEqual(mean, 0.25)
-        self.assertEqual(shared, 20)
-        self.assertGreater(low, 0)  # debate wins 5 tasks and loses none: a clear paired gain
-        self.assertIn("+25pp", report.render(rows))
+        paired = report.summarise(rows)["debate"]["vs_single"]
+        self.assertAlmostEqual(paired["mean_diff"], 0.25)
+        self.assertEqual((paired["better"], paired["worse"], paired["shared_tasks"]), (5, 0, 20))
+        self.assertAlmostEqual(paired["p_value"], 0.0625)  # exact McNemar: 2 / 2**5
+        self.assertIn("+25pp; 5 better, 0 worse; p=0.0625", report.render(rows))
         self.assertIsNone(report.summarise(rows)["single"]["vs_single"])
+
+    def test_sign_test_values(self):
+        self.assertAlmostEqual(report.sign_test_p(4, 0), 0.125)
+        self.assertAlmostEqual(report.sign_test_p(6, 1), 0.125)
+        self.assertAlmostEqual(report.sign_test_p(10, 0), 2 / 1024)
+        self.assertEqual(report.sign_test_p(0, 0), 1.0)
+        self.assertEqual(report.sign_test_p(3, 3), 1.0)
+
+    def test_sign_flip_with_repeats(self):
+        self.assertAlmostEqual(report.sign_flip_p([0.5, 0.5, 0.5, 0.0]), 0.25)  # 2 of 8 sign patterns as extreme
+        self.assertEqual(report.sign_flip_p([0.0, 0.0]), 1.0)
+        big = [1 / 3] * 30  # more than the exact limit: Monte Carlo, still clearly significant
+        self.assertLess(report.sign_flip_p(big), 0.001)
+        self.assertEqual(report.sign_flip_p(big), report.sign_flip_p(big))  # seeded
+
+    def test_same_task_id_different_prompts_do_not_pool(self):
+        rows = [row("single", "t0", True, prompt_sha256="aaa"), row("single", "t0", False, prompt_sha256="bbb")]
+        self.assertEqual(report.summarise(rows)["single"]["tasks"], 2)
 
     def test_mixed_setups_rejected(self):
         rows = [row("single", "a", True, model="m1"), row("single", "a", True, model="m2")]
         with self.assertRaisesRegex(ValueError, "mix"):
+            report.summarise(rows)
+        rows = [row("single", "a", True, seed=0), row("single", "a", True, seed=1)]
+        with self.assertRaisesRegex(ValueError, "'seed'"):
             report.summarise(rows)
 
     def test_bad_jsonl_line(self):
@@ -224,6 +252,25 @@ class CliTest(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(cli.main(["tasks", "--per-family", "1", "--export", str(path)]), 0)
             self.assertEqual(len(tasks.load_tasks(path)), len(tasks.FAMILIES) * 3)
+
+
+class ErrorKindTest(unittest.TestCase):
+    def test_classification(self):
+        from topobench.models import FATAL_ERRORS, error_kind
+
+        def named(name, status=None):
+            exc = type(name, (Exception,), {})("x")
+            if status is not None:
+                exc.status_code = status
+            return exc
+
+        for transient in ("RateLimitError", "APIConnectionError", "APITimeoutError", "InternalServerError"):
+            self.assertEqual(error_kind(named(transient)), "infrastructure", transient)
+        self.assertEqual(error_kind(named("APIStatusError", 529)), "infrastructure")
+        self.assertEqual(error_kind(ConnectionError()), "infrastructure")
+        self.assertEqual(error_kind(named("BadRequestError", 400)), "internal")
+        self.assertEqual(error_kind(ValueError()), "internal")
+        self.assertIn("BadRequestError", FATAL_ERRORS)
 
 
 class AnthropicModelTest(unittest.TestCase):
