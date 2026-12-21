@@ -36,7 +36,8 @@ pip install -e ".[anthropic]"     # or: pip install -e .   for the offline fake 
 ## Quick start (offline, free)
 
 The `fake` model needs no network access or API key. Use it to check the setup; its
-numbers say nothing about real models.
+numbers say nothing about real models. It always gives the same reply to the same
+prompt, so `--repeats` with it only duplicates rows.
 
 ```bash
 topobench run --model fake --out results/fake.jsonl
@@ -59,10 +60,18 @@ topobench run --model claude-opus-5-5 --effort medium \
 topobench report results/opus-small.jsonl --out results/opus-small.md
 ```
 
-**This spends real money.** `--max-cost` (default `$1.00`) stops new runs from
-starting once the spend reaches the cap. Runs already in flight still finish, so the
-total can go over by up to `--concurrency` runs. The first line printed tells you how
-many runs are planned.
+**This spends real money.** `--max-cost` (default `$1.00`) stops new tasks from
+starting once the spend reaches the cap. Tasks already running finish on every
+topology, so the total can go over the cap by up to `--concurrency` tasks. Each task
+runs on all four topologies, up to 16 calls in total. At the default cap of 8,000
+output tokens per call, one task can cost up to about $2.60 on Opus 5.5, so with
+`--concurrency 4` the overshoot can reach about $10 in the worst case. Most tasks cost
+far less. Start small. The first line printed tells you
+how many runs are planned.
+
+An existing results file is never overwritten unless you pass `--force`. If the API
+rejects your credentials, permissions or model name, the run stops at the first
+such error instead of filling the file with failures.
 
 Useful options:
 
@@ -71,7 +80,7 @@ Useful options:
 | `--model` | `fake` | `fake`, or a Claude model id (`claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-fable-5-2`) |
 | `--effort` | `medium` | `low`, `medium`, `high`, `xhigh` or `max`, sent on every call |
 | `--topologies` | all four | comma-separated subset |
-| `--repeats` | `1` | runs per task and topology; more repeats give tighter intervals |
+| `--repeats` | `1` | runs per task and topology; repeats measure run-to-run variation, more tasks narrow the intervals more |
 | `--per-family` | `2` | tasks per family and difficulty (6 families × 3 difficulties) |
 | `--difficulties` | `easy,medium,hard` | subset of the three levels |
 | `--families` | all | `arithmetic`, `lists`, `dates`, `word-problem`, `strings`, `bases` |
@@ -81,6 +90,7 @@ Useful options:
 | `--debate-rounds` | `2` | revision rounds before the judge |
 | `--max-subtasks` | `3` | orchestrator cap |
 | `--price-in`, `--price-out` | built-in table | override prices, in USD per million tokens |
+| `--force` | off | overwrite `--out` if it exists |
 
 ## Tasks
 
@@ -112,11 +122,16 @@ Bring your own tasks as a JSON list:
 ```
 
 `kind` sets how answers are compared:
-- `int`: numeric equality, so `1,234` matches `1234`
-- `exact`: whitespace-insensitive, case-sensitive
-- `text_ci`: whitespace- and case-insensitive
+- `int`: the single integer in the answer must equal the expected one. `1,234`, `77.`,
+  `**77**`, `$77` and `77 apples` all match `77`; `from 3 to 77` does not, because it
+  holds two numbers.
+- `exact`: case-sensitive. Whitespace differences, code ticks, quotes, bold and a final
+  period are forgiven.
+- `text_ci`: like `exact`, but case-insensitive.
 
 Models must end their reply with `<answer>...</answer>`; every topology asks for this.
+Matching forgives formatting so that the success rate measures reasoning, not how an
+answer was written. The raw answer is stored with every run, so results can be re-scored.
 
 **A note on difficulty.** A strong model may solve most built-in tasks with every
 topology. That result is still informative: it shows the extra calls buying nothing.
@@ -126,36 +141,60 @@ harder tasks of your own.
 ## Reading the report
 
 ```
-| Topology | Runs | Success | 95% CI | Errors | Refusals | Mean cost | Cost per correct | Mean time | Median time | Calls | Tokens |
+| Topology | Runs | Success | 95% CI | vs single (paired, 95% CI) | Success excl. infra errors | Errors (infra) | Refusals | Mean cost | Cost per correct | Mean time | Median time | Calls | Tokens |
 ```
 
 - **Success**: the share of runs with the correct final answer. Errors and refusals
   count as failures and are also listed in their own columns. No run is ever dropped.
-- **95% CI**: the [Wilson score interval](https://en.wikipedia.org/wiki/Binomial_proportion_confidence_interval#Wilson_score_interval).
-  If two topologies' intervals overlap, this run cannot tell them apart.
+- **95% CI**: the interval for the success rate. With one run per task it is the
+  [Wilson score interval](https://en.wikipedia.org/wiki/Binomial_proportion_confidence_interval#Wilson_score_interval).
+  With repeats it is a bootstrap over tasks, because repeats of the same task are not
+  independent trials and would make a naive interval look narrower than it is.
+- **vs single**: the paired difference in success rate against `single`, in percentage
+  points, on the tasks both ran, with a bootstrap 95% interval. **This is the column to
+  use when asking "is this topology better?"** If its interval includes 0, this run
+  shows no difference. Overlapping success intervals alone are not a test.
+- **Success excl. infra errors**: the success rate leaving out runs that failed because
+  of the API or the network (rate limits, overload, timeouts) rather than the topology.
+  Multi-call topologies hit these more often, so compare both numbers.
 - **Cost per correct**: total cost divided by correct answers. This is usually the
-  number to compare.
+  cost number to compare.
 - **Median time** is reported because a few rate-limited calls can skew the mean.
 
 A second table breaks success down by task family.
 
-Raw results are JSONL, one record per run, with the tokens, stop reasons, the final
-answer and notes such as `decompose_fallback` or `agreed_after_round_1`. Keep the raw
-files when you publish numbers, so others can recompute them.
+Raw results are JSONL, one record per run. Each record holds:
+- the tokens, stop reasons and calls (including calls that failed)
+- the raw final answer, the error and its type (`infrastructure` or `internal`)
+- notes such as `decompose_fallback` or `agreed_after_round_1`
+- a hash of the task prompt
+- every setting needed to reproduce the run: model, effort, seed, suite options,
+  token and topology limits, and the package version
+
+Keep the raw files when you publish numbers, so others can recompute them. A report
+refuses to merge results from different models or effort levels.
 
 ## Method and fairness
 
 - **Same model and effort for every topology.** Each call goes through one tracer that
   counts calls, tokens and stop reasons the same way for all of them.
-- **Fair under the cost cap.** Runs are scheduled repeat by repeat, then task by task,
-  with the topologies interleaved inside each task. If the cost cap stops a run early,
-  every topology has covered the same tasks.
+- **Fair under the cost cap.** Work is scheduled in groups of one task on every
+  topology, and the cap is checked before each group starts. If the cap stops a run
+  early, every topology has covered the same tasks. Inside a group the topologies run
+  in a seeded random order, so none always goes first or last.
+- **Debate agreement is judged like scoring.** Debaters who give equivalent answers
+  (`FF` and `ff` for a case-insensitive task, `1,234` and `1234`) count as agreeing,
+  so debate is not pushed into extra rounds by formatting.
+- **Stable task ids.** Each task has its own random stream, so `lists-easy-0` names the
+  same task whatever `--per-family` or `--families` you choose.
 - **No silent model switching.** Server-side refusal fallbacks are not used, because
   they would answer with a different model. A refusal is recorded as a refusal.
 - **List prices.** Prices come from a snapshot of Anthropic's list prices (cached
   2026-11-03), in `src/topobench/pricing.py`. Prompt caching and batch discounts are
   not modelled, so costs for multi-call topologies are upper bounds. Raw token counts
   are stored, so cost can be recomputed at any price.
+- **Retries before failure.** The Claude client retries transient API errors up to 6
+  times before a call counts as failed.
 - **Compare within one run.** Wall time depends on the network and rate limits, so
   compare topologies run together, not across days.
 
