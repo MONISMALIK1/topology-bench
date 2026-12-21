@@ -70,8 +70,10 @@ far less. Start small. The first line printed tells you
 how many runs are planned.
 
 An existing results file is never overwritten unless you pass `--force`. If the API
-rejects your credentials, permissions or model name, the run stops at the first
-such error instead of filling the file with failures.
+rejects your credentials, permissions, model name or a setting (a 400 such as an
+invalid `--max-tokens`), the run stops at the first such error instead of filling the
+file with failures. Every record is written as soon as its run finishes, so stopping
+a run loses nothing already paid for.
 
 Useful options:
 
@@ -85,7 +87,7 @@ Useful options:
 | `--difficulties` | `easy,medium,hard` | subset of the three levels |
 | `--families` | all | `arithmetic`, `lists`, `dates`, `word-problem`, `strings`, `bases` |
 | `--tasks-file` | none | your own tasks as JSON (see below) |
-| `--concurrency` | `4` | runs in parallel |
+| `--concurrency` | `4` | tasks in parallel; each task runs its topologies one after another |
 | `--max-tokens` | `8000` | per call; thinking counts towards it |
 | `--debate-rounds` | `2` | revision rounds before the judge |
 | `--max-subtasks` | `3` | orchestrator cap |
@@ -122,11 +124,11 @@ Bring your own tasks as a JSON list:
 ```
 
 `kind` sets how answers are compared:
-- `int`: the single integer in the answer must equal the expected one. `1,234`, `77.`,
-  `**77**`, `$77` and `77 apples` all match `77`; `from 3 to 77` does not, because it
-  holds two numbers.
-- `exact`: case-sensitive. Whitespace differences, code ticks, quotes, bold and a final
-  period are forgiven.
+- `int`: the single integer in the answer must equal the expected one. `1,234`, `1 234`,
+  `77.`, `**77**`, `$77` and `77 apples` all match the number they contain;
+  `from 3 to 77` matches nothing, because it holds two numbers.
+- `exact`: case-sensitive. Whitespace differences and any mix of code ticks, quotes,
+  bold and a final period around the answer are forgiven.
 - `text_ci`: like `exact`, but case-insensitive.
 
 Models must end their reply with `<answer>...</answer>`; every topology asks for this.
@@ -146,17 +148,25 @@ harder tasks of your own.
 
 - **Success**: the share of runs with the correct final answer. Errors and refusals
   count as failures and are also listed in their own columns. No run is ever dropped.
-- **95% CI**: the interval for the success rate. With one run per task it is the
-  [Wilson score interval](https://en.wikipedia.org/wiki/Binomial_proportion_confidence_interval#Wilson_score_interval).
-  With repeats it is a bootstrap over tasks, because repeats of the same task are not
-  independent trials and would make a naive interval look narrower than it is.
-- **vs single**: the paired difference in success rate against `single`, in percentage
-  points, on the tasks both ran, with a bootstrap 95% interval. **This is the column to
-  use when asking "is this topology better?"** If its interval includes 0, this run
-  shows no difference. Overlapping success intervals alone are not a test.
+- **95% CI**: the [Wilson score interval](https://en.wikipedia.org/wiki/Binomial_proportion_confidence_interval#Wilson_score_interval)
+  for the success rate. With repeats, each task counts as one trial, scored by its
+  share of correct repeats. Repeats of a task are not independent, and counting each
+  one would make the interval look narrower than it is.
+- **vs single**: a paired comparison with `single` on the tasks both ran. It shows the
+  difference in success rate in percentage points, how many tasks this topology did
+  better and worse on, and a p-value. With one run per task the p-value comes from an
+  exact sign test (McNemar's exact test). With repeats it comes from a sign-flip
+  permutation test on the per-task differences, which is exact up to 16 differing tasks
+  and seeded Monte Carlo beyond that.
+  **This is the column to use when asking "is this topology better?"** A p-value of
+  0.05 or more means this run shows no difference. For example, winning 5 tasks and
+  losing none gives p = 0.0625: not enough evidence yet. Overlapping success intervals
+  alone are not a test.
 - **Success excl. infra errors**: the success rate leaving out runs that failed because
-  of the API or the network (rate limits, overload, timeouts) rather than the topology.
-  Multi-call topologies hit these more often, so compare both numbers.
+  of the API or the network (rate limits, server errors and overload, timeouts) rather
+  than the topology. Multi-call topologies hit these more often, so compare both
+  numbers. Each topology drops its own failed runs here. The paired column does not
+  drop them, so it compares every shared task.
 - **Cost per correct**: total cost divided by correct answers. This is usually the
   cost number to compare.
 - **Median time** is reported because a few rate-limited calls can skew the mean.
@@ -167,12 +177,14 @@ Raw results are JSONL, one record per run. Each record holds:
 - the tokens, stop reasons and calls (including calls that failed)
 - the raw final answer, the error and its type (`infrastructure` or `internal`)
 - notes such as `decompose_fallback` or `agreed_after_round_1`
-- a hash of the task prompt
+- the SHA-256 of the task prompt; the report groups tasks by it, so the same id with a
+  different prompt never pools
 - every setting needed to reproduce the run: model, effort, seed, suite options,
   token and topology limits, and the package version
 
 Keep the raw files when you publish numbers, so others can recompute them. A report
-refuses to merge results from different models or effort levels.
+refuses to merge results that differ in model, effort, seed, suite options, task file
+or limits.
 
 ## Method and fairness
 
