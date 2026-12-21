@@ -12,6 +12,8 @@ import random
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from topobench.answers import parse_int
+
 KINDS = ("int", "exact", "text_ci")
 DIFFICULTIES = ("easy", "medium", "hard")
 
@@ -30,6 +32,8 @@ class Task:
             raise ValueError(f"task {self.id}: kind must be one of {KINDS}, got {self.kind!r}")
         if not self.prompt.strip() or not self.answer.strip():
             raise ValueError(f"task {self.id}: prompt and answer must be non-empty")
+        if self.kind == "int" and parse_int(self.answer) is None:
+            raise ValueError(f"task {self.id}: kind is int but the answer {self.answer!r} is not an integer")
 
 
 # --- pure answer functions (tested directly) ---------------------------------
@@ -72,7 +76,8 @@ STRING_OPS = {
     "reverse the letters of every word": lambda w: [x[::-1] for x in w],
     "uppercase every second word (the 2nd, 4th, and so on)": lambda w: [x.upper() if i % 2 else x for i, x in enumerate(w)],
     "replace every vowel (a, e, i, o, u, either case) with *": lambda w: ["".join("*" if c in "aeiouAEIOU" else c for c in x) for x in w],
-    "sort the words alphabetically, ignoring case": lambda w: sorted(w, key=str.lower),
+    # '*' sorts before every letter (ASCII order); the prompt says so, to keep the answer unambiguous.
+    "sort the words alphabetically, ignoring case, with * coming before every letter": lambda w: sorted(w, key=str.lower),
 }
 
 
@@ -168,15 +173,15 @@ def _strings(rng: random.Random, difficulty: str) -> tuple[str, str, str]:
 def _bases(rng: random.Random, difficulty: str) -> tuple[str, str, str]:
     if difficulty == "easy":
         n, base = rng.randint(16, 255), 2
-        return f"Convert the decimal number {n} to base {base}.", to_base(n, base), "text_ci"
+        return f"Convert the decimal number {n} to base {base}. Give only the digits.", to_base(n, base), "text_ci"
     if difficulty == "medium":
         n, base = rng.randint(1000, 99999), rng.randint(3, 9)
-        return f"Convert the decimal number {n} to base {base}.", to_base(n, base), "text_ci"
+        return f"Convert the decimal number {n} to base {base}. Give only the digits.", to_base(n, base), "text_ci"
     n = rng.randint(10**6, 10**9)
     src, dst = rng.randint(3, 9), rng.randint(11, 16)
     prompt = (
         f"The number {to_base(n, src)} is written in base {src}. Write it in base {dst}, "
-        "using the letters a-f for digits above 9."
+        "using the letters a-f for digits above 9. Give only the digits."
     )
     return prompt, to_base(n, dst), "text_ci"
 
@@ -193,16 +198,19 @@ FAMILIES = {
 
 def build_suite(seed: int = 0, per_family: int = 2, difficulties: tuple[str, ...] = DIFFICULTIES,
                 families: tuple[str, ...] | None = None) -> list[Task]:
-    """Deterministic for a given seed and arguments."""
+    """Deterministic. Each task has its own random stream, so a task id names the same task
+    whatever per_family, families or difficulties are chosen."""
     chosen = families or tuple(FAMILIES)
     unknown = set(chosen) - set(FAMILIES) or set(difficulties) - set(DIFFICULTIES)
     if unknown:
         raise ValueError(f"unknown family or difficulty: {sorted(unknown)}")
-    rng = random.Random(seed)
+    if per_family < 1 or not difficulties:
+        raise ValueError("per_family must be at least 1 and difficulties must not be empty")
     tasks = []
     for family in chosen:
         for difficulty in difficulties:
             for i in range(per_family):
+                rng = random.Random(f"{seed}:{family}:{difficulty}:{i}")
                 prompt, answer, kind = FAMILIES[family](rng, difficulty)
                 tasks.append(Task(f"{family}-{difficulty}-{i}", family, difficulty, prompt, answer, kind))
     return tasks

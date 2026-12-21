@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 from topobench import tasks
-from topobench.answers import extract_answer, is_correct
+from topobench.answers import extract_answer, is_correct, parse_int, same_answer
 
 
 class AnswerFunctionsTest(unittest.TestCase):
@@ -52,9 +52,20 @@ class SuiteTest(unittest.TestCase):
     def test_known_seed_zero_examples(self):
         by_id = {t.id: t for t in tasks.build_suite(seed=0, per_family=1)}
         dates = by_id["dates-easy-0"]
-        self.assertIn("2024-03-27", dates.prompt)
-        self.assertIn("Add 36 days", dates.prompt)
-        self.assertEqual(dates.answer, "2024-05-02")  # Mar 27 + 4 = Mar 31, + 30 = Apr 30, + 2 = May 2
+        self.assertIn("2028-10-25", dates.prompt)
+        self.assertIn("Add 35 days", dates.prompt)
+        self.assertEqual(dates.answer, "2028-11-29")  # Oct 25 + 6 = Oct 31, + 29 = Nov 29
+
+    def test_task_ids_are_stable_across_suite_options(self):
+        small = {t.id: t for t in tasks.build_suite(seed=4, per_family=1)}
+        large = {t.id: t for t in tasks.build_suite(seed=4, per_family=3)}
+        only_lists = {t.id: t for t in tasks.build_suite(seed=4, per_family=2, families=("lists",))}
+        self.assertEqual(small["lists-easy-0"], large["lists-easy-0"])
+        self.assertEqual(small["lists-easy-0"], only_lists["lists-easy-0"])
+
+    def test_int_task_needs_integer_answer(self):
+        with self.assertRaisesRegex(ValueError, "not an integer"):
+            tasks.Task("x", "f", "d", "prompt", "seven", "int")
 
     def test_word_problem_grammar(self):
         for t in tasks.build_suite(seed=3, per_family=5, families=("word-problem",)):
@@ -65,6 +76,8 @@ class SuiteTest(unittest.TestCase):
             tasks.build_suite(families=("chess",))
         with self.assertRaises(ValueError):
             tasks.build_suite(difficulties=("extreme",))
+        with self.assertRaises(ValueError):
+            tasks.build_suite(per_family=0)
 
     def test_json_round_trip_and_validation(self):
         suite = tasks.build_suite(per_family=1)
@@ -96,6 +109,27 @@ class AnswerCheckTest(unittest.TestCase):
         self.assertFalse(is_correct("12.5", "12", "int"))
         self.assertFalse(is_correct("twelve", "12", "int"))
         self.assertFalse(is_correct(None, "12", "int"))
+
+    def test_int_forgives_formatting(self):
+        for answer in ["77.", "77 apples", "$77", "**77**", "`77`", "The answer is 77"]:
+            self.assertTrue(is_correct(answer, "77", "int"), answer)
+        self.assertTrue(is_correct("\u221298", "-98", "int"))  # Unicode minus
+        self.assertFalse(is_correct("from 3 to 77", "77", "int"))  # two numbers: ambiguous
+        self.assertEqual(parse_int("1,234,567"), 1234567)
+        self.assertIsNone(parse_int("1,23"))
+
+    def test_text_forgives_wrapping(self):
+        self.assertTrue(is_correct("2024-05-02.", "2024-05-02", "exact"))
+        self.assertTrue(is_correct("`ab CD`", "ab CD", "exact"))
+        self.assertTrue(is_correct("**ab CD**", "ab CD", "exact"))
+        self.assertTrue(is_correct("*rb*t c*d*r", "*rb*t c*d*r", "exact"))  # '*' inside answers is kept
+        self.assertFalse(is_correct("rb*t c*d*r", "*rb*t c*d*r", "exact"))
+
+    def test_same_answer(self):
+        self.assertTrue(same_answer("text_ci")("FF", "ff"))
+        self.assertTrue(same_answer("int")("1,234", "1234"))
+        self.assertFalse(same_answer("int")("12", "13"))
+        self.assertFalse(same_answer("exact")(None, "x"))
 
     def test_exact_is_case_sensitive(self):
         self.assertTrue(is_correct("ab  CD", "ab CD", "exact"))
