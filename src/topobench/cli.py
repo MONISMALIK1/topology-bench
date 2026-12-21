@@ -6,7 +6,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from topobench import report, runner, tasks, topologies
+from topobench import __version__, report, runner, tasks, topologies
 from topobench.models import AnthropicModel, FakeModel
 from topobench.pricing import price_for
 
@@ -50,14 +50,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--concurrency", type=int, default=4)
     p_run.add_argument("--max-tokens", type=int, default=8000, help="per model call")
     p_run.add_argument("--max-cost", type=float, default=1.0,
-                       help="stop starting new runs once this many USD are spent (default 1.0; runs already "
-                            "in flight still finish, so the total can go slightly over)")
+                       help="stop starting new tasks once this many USD are spent (default 1.0). Tasks already "
+                            "running finish, so the total can exceed the cap by up to --concurrency tasks, "
+                            "each run on every topology")
     p_run.add_argument("--price-in", type=float, help="override input price, USD per million tokens")
     p_run.add_argument("--price-out", type=float, help="override output price, USD per million tokens")
     p_run.add_argument("--fake-accuracy", type=float, default=0.8, help="fake model only")
     p_run.add_argument("--debate-rounds", type=int, default=2)
     p_run.add_argument("--max-subtasks", type=int, default=3)
     p_run.add_argument("--out", default="results/results.jsonl")
+    p_run.add_argument("--force", action="store_true", help="overwrite --out if it already exists")
 
     p_report = sub.add_parser("report", help="summarise a JSONL results file")
     p_report.add_argument("results")
@@ -76,32 +78,56 @@ def cmd_tasks(args: argparse.Namespace) -> int:
     return 0
 
 
+def _validate_run_args(args: argparse.Namespace, names: list[str]) -> str | None:
+    unknown = [n for n in names if n not in topologies.TOPOLOGIES]
+    if unknown or not names:
+        return f"unknown or missing topology: {unknown or names}"
+    for flag in ("repeats", "concurrency", "max_tokens", "per_family", "max_subtasks"):
+        if getattr(args, flag) < 1:
+            return f"--{flag.replace('_', '-')} must be at least 1"
+    if args.max_cost < 0 or args.debate_rounds < 0:
+        return "--max-cost and --debate-rounds must not be negative"
+    return None
+
+
 def cmd_run(args: argparse.Namespace) -> int:
-    suite = _load_suite(args)
     names = _csv(args.topologies)
-    for name in names:
-        if name not in topologies.TOPOLOGIES:
-            print(f"error: unknown topology {name!r}", file=sys.stderr)
-            return 2
-    if args.model == "fake":
-        model = FakeModel({t.prompt: t.answer for t in suite}, accuracy=args.fake_accuracy, seed=args.seed)
-    else:
-        model = AnthropicModel(args.model, effort=args.effort)
+    problem = _validate_run_args(args, names)
+    if problem:
+        print(f"error: {problem}", file=sys.stderr)
+        return 2
     prices = price_for(args.model, args.price_in, args.price_out)
     if prices is None:
         print(f"error: no price known for {args.model}; pass --price-in and --price-out", file=sys.stderr)
         return 2
+    suite = _load_suite(args)
+    if args.model == "fake":
+        model = FakeModel({t.prompt: t.answer for t in suite}, accuracy=args.fake_accuracy, seed=args.seed)
+    else:
+        model = AnthropicModel(args.model, effort=args.effort)
     jobs = len(suite) * len(names) * args.repeats
     print(f"Running {jobs} runs ({len(suite)} tasks x {len(names)} topologies x {args.repeats} repeats) "
           f"on {args.model}, cost cap ${args.max_cost:.2f}", file=sys.stderr)
     summary = runner.run_benchmark(
         model, suite, names, Path(args.out),
         repeats=args.repeats, concurrency=args.concurrency, max_cost=args.max_cost, prices=prices,
-        max_tokens=args.max_tokens,
+        max_tokens=args.max_tokens, seed=args.seed, overwrite=args.force,
         topology_options={"rounds": args.debate_rounds, "max_subtasks": args.max_subtasks},
-        meta={"model": args.model, "effort": args.effort if args.model != "fake" else None, "seed": args.seed},
+        meta={
+            # Everything needed to reproduce the run travels with every record.
+            "model": args.model, "effort": args.effort if args.model != "fake" else None,
+            "seed": args.seed, "per_family": args.per_family, "difficulties": args.difficulties,
+            "families": args.families, "tasks_file": args.tasks_file, "max_tokens": args.max_tokens,
+            "debate_rounds": args.debate_rounds, "max_subtasks": args.max_subtasks,
+            "fake_accuracy": args.fake_accuracy if args.model == "fake" else None,
+            "topobench_version": __version__,
+        },
     )
     print(f"Wrote {len(summary.records)} records to {args.out}; spent ${summary.spent_usd:.4f}", file=sys.stderr)
+    if summary.fatal_error:
+        print(f"Stopped early after a fatal error, {summary.skipped} runs not started: {summary.fatal_error}",
+              file=sys.stderr)
+        return 1
     if summary.skipped:
         print(f"Skipped {summary.skipped} runs: cost cap reached", file=sys.stderr)
     return 0

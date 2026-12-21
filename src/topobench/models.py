@@ -34,14 +34,20 @@ class Tracer:
     """Wraps a model and records usage. Safe to share between threads."""
 
     model: Model
-    calls: int = 0
+    calls: int = 0  # calls that returned
+    failed_calls: int = 0  # calls that raised; any tokens they used are not reported back
     input_tokens: int = 0
     output_tokens: int = 0
     stop_reasons: list[str] = field(default_factory=list)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def __call__(self, system: str, prompt: str, max_tokens: int = 4096) -> str:
-        completion = self.model.complete(system, prompt, max_tokens)
+        try:
+            completion = self.model.complete(system, prompt, max_tokens)
+        except Exception:
+            with self._lock:
+                self.failed_calls += 1
+            raise
         with self._lock:
             self.calls += 1
             self.input_tokens += completion.input_tokens
@@ -72,7 +78,8 @@ class FakeModel:
 
     It knows the expected answers of the tasks it is given, finds which task a prompt
     is about, and answers correctly with probability `accuracy`. The choice is seeded
-    by a hash of the prompt, so results do not depend on thread scheduling.
+    by a hash of the prompt, so results do not depend on thread scheduling. The same
+    prompt always gets the same reply, so --repeats only duplicates fake rows.
     """
 
     name = "fake"
@@ -109,10 +116,22 @@ def _corrupt(answer: str) -> str:
     return answer + "x"
 
 
+# Errors that will hit every remaining run the same way: stop the benchmark instead.
+FATAL_ERRORS = {"AuthenticationError", "PermissionDeniedError", "NotFoundError"}
+
+
+def error_kind(exc: BaseException) -> str:
+    """'infrastructure' for API and network failures, 'internal' for everything else."""
+    if type(exc).__module__.split(".")[0] == "anthropic" or isinstance(exc, (ConnectionError, TimeoutError)):
+        return "infrastructure"
+    return "internal"
+
+
 class AnthropicModel:
     """Claude through the official SDK. The SDK is imported only when this is built."""
 
-    def __init__(self, model: str = "claude-opus-5-5", effort: str = "medium", timeout: float = 600.0):
+    def __init__(self, model: str = "claude-opus-5-5", effort: str = "medium", timeout: float = 600.0,
+                 max_retries: int = 6):
         try:
             import anthropic
         except ImportError as exc:
@@ -122,7 +141,9 @@ class AnthropicModel:
         self.name = model
         self._effort = effort
         # Credentials resolve from the environment (ANTHROPIC_API_KEY or `ant auth login`).
-        self._client = anthropic.Anthropic(timeout=timeout)
+        # Extra retries (SDK default is 2): multi-call topologies hit rate limits more often,
+        # and a transient 429/529 should not count against them as a wrong answer.
+        self._client = anthropic.Anthropic(timeout=timeout, max_retries=max_retries)
 
     def complete(self, system: str, prompt: str, max_tokens: int) -> Completion:
         response = self._client.messages.create(
