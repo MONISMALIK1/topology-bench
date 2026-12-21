@@ -117,12 +117,21 @@ def _corrupt(answer: str) -> str:
 
 
 # Errors that will hit every remaining run the same way: stop the benchmark instead.
-FATAL_ERRORS = {"AuthenticationError", "PermissionDeniedError", "NotFoundError"}
+# BadRequestError (400) is here because it almost always means a bad setting, such as an
+# invalid --max-tokens or effort for the model; benchmark prompts are far below any limit.
+FATAL_ERRORS = {"AuthenticationError", "PermissionDeniedError", "NotFoundError", "BadRequestError"}
+
+# Transient failures that are not the topology's fault (after the SDK's retries ran out).
+TRANSIENT_ERRORS = {"RateLimitError", "InternalServerError", "OverloadedError", "ServiceUnavailableError",
+                    "APIConnectionError", "APITimeoutError"}
 
 
 def error_kind(exc: BaseException) -> str:
-    """'infrastructure' for API and network failures, 'internal' for everything else."""
-    if type(exc).__module__.split(".")[0] == "anthropic" or isinstance(exc, (ConnectionError, TimeoutError)):
+    """'infrastructure' for rate limits, server errors and network failures; 'internal' otherwise."""
+    if isinstance(exc, (ConnectionError, TimeoutError)) or type(exc).__name__ in TRANSIENT_ERRORS:
+        return "infrastructure"
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int) and status >= 500:
         return "infrastructure"
     return "internal"
 

@@ -116,12 +116,18 @@ class AnswerCheckTest(unittest.TestCase):
         self.assertTrue(is_correct("\u221298", "-98", "int"))  # Unicode minus
         self.assertFalse(is_correct("from 3 to 77", "77", "int"))  # two numbers: ambiguous
         self.assertEqual(parse_int("1,234,567"), 1234567)
+        self.assertEqual(parse_int("1 234"), 1234)
+        self.assertEqual(parse_int("Step-98"), 98)
+        self.assertEqual(parse_int("-98"), -98)
         self.assertIsNone(parse_int("1,23"))
 
     def test_text_forgives_wrapping(self):
         self.assertTrue(is_correct("2024-05-02.", "2024-05-02", "exact"))
         self.assertTrue(is_correct("`ab CD`", "ab CD", "exact"))
         self.assertTrue(is_correct("**ab CD**", "ab CD", "exact"))
+        self.assertTrue(is_correct("**ff**.", "ff", "text_ci"))
+        self.assertTrue(is_correct("`ff`.", "ff", "text_ci"))
+        self.assertTrue(is_correct("\"**ff**\".", "ff", "text_ci"))
         self.assertTrue(is_correct("*rb*t c*d*r", "*rb*t c*d*r", "exact"))  # '*' inside answers is kept
         self.assertFalse(is_correct("rb*t c*d*r", "*rb*t c*d*r", "exact"))
 

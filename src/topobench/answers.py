@@ -10,8 +10,9 @@ from __future__ import annotations
 import re
 
 _ANSWER_TAG = re.compile(r"<answer>(.*?)</answer>", re.DOTALL | re.IGNORECASE)
-_NUMBER = re.compile(r"[-+]?\d+(?:\.\d+)?")
-_THOUSANDS = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
+# A sign counts only when it is not glued to a word ("Step-98" reads as 98, not -98).
+_NUMBER = re.compile(r"(?:(?<![\w-])[-+])?\d+(?:\.\d+)?")
+_THOUSANDS = re.compile(r"(?<=\d)[, ](?=\d{3}(?!\d))")
 
 ANSWER_FORMAT = "End your reply with the final answer alone inside <answer></answer> tags."
 
@@ -27,8 +28,8 @@ def extract_answer(text: str) -> str | None:
 def parse_int(value: str) -> int | None:
     """The single integer in the text, or None if there is not exactly one.
 
-    "1,234" -> 1234, "77." -> 77, "**12** apples" -> 12, "12.0" -> 12, "−98" -> -98,
-    but "12.5" and "from 3 to 4" -> None.
+    "1,234" and "1 234" -> 1234, "77." -> 77, "**12** apples" -> 12, "12.0" -> 12,
+    "−98" -> -98, but "12.5" and "from 3 to 4" -> None.
     """
     cleaned = _THOUSANDS.sub("", value.replace("\u2212", "-"))
     numbers = _NUMBER.findall(cleaned)
@@ -41,17 +42,22 @@ def parse_int(value: str) -> int | None:
 
 
 def _text_variants(value: str) -> set[str]:
-    """The answer plus copies with common wrapping removed (code ticks, quotes, bold, final period)."""
-    base = " ".join(value.split())
-    variants = {base}
-    for v in list(variants):
-        variants.add(v.strip("`'\""))
-    for v in list(variants):
+    """The answer plus every copy reachable by removing wrapping (code ticks, quotes, bold,
+    a final period) in any order, repeated until nothing new appears."""
+
+    def unwrap(v: str) -> set[str]:
+        out = {v.strip("`'\"")}
         if v.startswith("**") and v.endswith("**") and len(v) > 4:
-            variants.add(v[2:-2].strip())
-    for v in list(variants):
+            out.add(v[2:-2].strip())
         if v.endswith("."):
-            variants.add(v[:-1].rstrip())
+            out.add(v[:-1].rstrip())
+        return out - {""}
+
+    variants = {" ".join(value.split())}
+    frontier = set(variants)
+    while frontier:
+        frontier = {u for v in frontier for u in unwrap(v)} - variants
+        variants |= frontier
     return variants
 
 

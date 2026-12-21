@@ -1,8 +1,8 @@
 """End-to-end check of every generator: parse the prompt text a model would see and
 recompute the answer independently of the code that generated it."""
 
-import ast
 import datetime as dt
+import json
 import re
 import unittest
 
@@ -20,7 +20,7 @@ def recompute(t: tasks.Task) -> str:
             value = {"add": value + n, "subtract": value - n, "multiply": value * n}[words[0]]
         return str(value)
     if t.family == "lists":
-        nums = ast.literal_eval(re.search(r"\[.*?\]", p).group(0))
+        nums = json.loads(re.search(r"\[.*?\]", p).group(0))
         unique = []
         for x in nums:
             if x not in unique:

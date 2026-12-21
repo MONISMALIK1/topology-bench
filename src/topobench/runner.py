@@ -47,7 +47,7 @@ def plan_groups(tasks: list[Task], topology_names: list[str], repeats: int, seed
 
 
 def prompt_hash(prompt: str) -> str:
-    return hashlib.sha256(prompt.encode()).hexdigest()[:16]
+    return hashlib.sha256(prompt.encode()).hexdigest()
 
 
 def run_one(model: Model, task: Task, topology, prices: tuple[float, float] | None) -> dict[str, Any]:
@@ -121,15 +121,15 @@ def run_benchmark(
                 if stop:
                     summary.skipped += len(order)
                     return
-            records = [{**(meta or {}), "repeat": repeat, **run_one(model, task, built[n], prices)} for n in order]
-            with lock:
-                for record in records:
+            for name in order:  # one task's topologies run one after another
+                record = {**(meta or {}), "repeat": repeat, **run_one(model, task, built[name], prices)}
+                with lock:  # written as soon as it exists, so a killed run loses nothing it paid for
                     summary.spent_usd += record["cost_usd"] or 0.0
                     summary.records.append(record)
                     out.write(json.dumps(record) + "\n")
+                    out.flush()
                     if summary.fatal_error is None and record["error"] and record["error"].split(":")[0] in FATAL_ERRORS:
                         summary.fatal_error = record["error"]
-                out.flush()
 
         with ThreadPoolExecutor(max_workers=concurrency) as pool:
             list(pool.map(group, plan_groups(tasks, topology_names, repeats, seed)))
