@@ -2,6 +2,7 @@ import threading
 import unittest
 
 from topobench import topologies
+from topobench.answers import same_answer
 from topobench.models import ScriptedModel, Tracer
 
 PROBLEM = "What is 2 + 2?"
@@ -62,6 +63,8 @@ class OrchestratorTest(unittest.TestCase):
 
     def test_parse_subtasks(self):
         self.assertEqual(topologies.parse_subtasks('["x", " ", 3, "y"]', 5), ["x", "y"])
+        self.assertEqual(topologies.parse_subtasks('["a", "b"]\n\nSee step [2]', 5), ["a", "b"])
+        self.assertEqual(topologies.parse_subtasks('Step [1] first. ["a"]', 5), ["a"])
         self.assertIsNone(topologies.parse_subtasks("[not json]", 3))
         self.assertIsNone(topologies.parse_subtasks('{"a": 1}', 3))
         self.assertIsNone(topologies.parse_subtasks("[]", 3))
@@ -73,6 +76,22 @@ class DebateTest(unittest.TestCase):
         outcome = topologies.Debate(debaters=2, rounds=2).run(PROBLEM, tracer)
         self.assertEqual((outcome.answer, tracer.calls), ("4", 2))
         self.assertIn("agreed_after_round_0", outcome.notes)
+
+    def test_equivalent_answers_count_as_agreement(self):
+        def debater(system, prompt):
+            return "<answer>FF</answer>" if "debater 1" in system else "<answer>ff</answer>"
+
+        tracer = Tracer(roles_model({"debater": debater}))
+        outcome = topologies.Debate(rounds=2).run(PROBLEM, tracer, same=same_answer("text_ci"))
+        self.assertEqual(tracer.calls, 2)
+        self.assertEqual(outcome.answer, "FF")
+
+        def numbers(system, prompt):
+            return "<answer>1,234</answer>" if "debater 1" in system else "<answer>1234</answer>"
+
+        tracer = Tracer(roles_model({"debater": numbers}))
+        topologies.Debate(rounds=2).run(PROBLEM, tracer, same=same_answer("int"))
+        self.assertEqual(tracer.calls, 2)
 
     def test_disagreement_goes_to_judge(self):
         def debater(system, prompt):
@@ -108,6 +127,8 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(topologies.build("orchestrator", rounds=1, max_subtasks=2).max_subtasks, 2)
         with self.assertRaises(ValueError):
             topologies.build("mesh")
+        with self.assertRaisesRegex(ValueError, "rouds"):
+            topologies.build("debate", rouds=3)
 
 
 if __name__ == "__main__":

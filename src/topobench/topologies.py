@@ -16,6 +16,11 @@ from typing import Callable
 from topobench.answers import ANSWER_FORMAT, extract_answer
 
 Call = Callable[..., str]  # Tracer: (system, prompt, max_tokens) -> text
+Same = Callable[[str | None, str | None], bool]  # do two answers mean the same thing?
+
+
+def _exact(a: str | None, b: str | None) -> bool:
+    return a is not None and a == b
 
 
 @dataclass
@@ -29,7 +34,7 @@ class Single:
     max_tokens: int = 8000
     name: str = "single"
 
-    def run(self, problem: str, call: Call) -> Outcome:
+    def run(self, problem: str, call: Call, same: Same = _exact) -> Outcome:
         system = "ROLE: solver\nYou solve multi-step problems carefully. " + ANSWER_FORMAT
         return Outcome(extract_answer(call(system, problem, self.max_tokens)))
 
@@ -41,7 +46,7 @@ class Pipeline:
     max_tokens: int = 8000
     name: str = "pipeline"
 
-    def run(self, problem: str, call: Call) -> Outcome:
+    def run(self, problem: str, call: Call, same: Same = _exact) -> Outcome:
         plan = call(
             "ROLE: planner\nYou write a numbered plan of the steps needed to solve a problem. "
             "Do not carry out the steps and do not give an answer.",
@@ -63,18 +68,19 @@ class Pipeline:
 
 
 def parse_subtasks(text: str, limit: int) -> list[str] | None:
-    """First JSON array of non-empty strings in the text, cut to `limit`; None if invalid."""
-    match = re.search(r"\[.*\]", text or "", re.DOTALL)
-    if not match:
-        return None
-    try:
-        items = json.loads(match.group(0))
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(items, list):
-        return None
-    subtasks = [s.strip() for s in items if isinstance(s, str) and s.strip()]
-    return subtasks[:limit] or None
+    """First JSON array of non-empty strings in the text, cut to `limit`; None if there is none."""
+    decoder = json.JSONDecoder()
+    text = text or ""
+    for start in (m.start() for m in re.finditer(r"\[", text)):
+        try:
+            items, _ = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(items, list):
+            subtasks = [s.strip() for s in items if isinstance(s, str) and s.strip()]
+            if subtasks:
+                return subtasks[:limit]
+    return None
 
 
 @dataclass
@@ -85,7 +91,7 @@ class Orchestrator:
     max_tokens: int = 8000
     name: str = "orchestrator"
 
-    def run(self, problem: str, call: Call) -> Outcome:
+    def run(self, problem: str, call: Call, same: Same = _exact) -> Outcome:
         notes = []
         plan = call(
             f"ROLE: lead-decompose\nYou split a problem into 2 to {self.max_subtasks} smaller subtasks "
@@ -135,19 +141,21 @@ class Debate:
             return list(pool.map(fn, range(self.debaters)))
 
     @staticmethod
-    def _agreed(replies: list[str]) -> str | None:
-        answers = {extract_answer(r) for r in replies}
-        if len(answers) == 1 and None not in answers:
-            return answers.pop()
+    def _agreed(replies: list[str], same: Same) -> str | None:
+        """The shared answer if every debater gives the same one, judged by `same`."""
+        answers = [extract_answer(r) for r in replies]
+        first = answers[0]
+        if first is not None and all(same(first, a) for a in answers[1:]):
+            return first
         return None
 
-    def run(self, problem: str, call: Call) -> Outcome:
+    def run(self, problem: str, call: Call, same: Same = _exact) -> Outcome:
         replies = self._parallel(lambda i: call(
             f"ROLE: debater\nYou are debater {i + 1}. Solve the problem independently. " + ANSWER_FORMAT,
             f"Problem:\n{problem}", self.max_tokens,
         ))
         for round_no in range(self.rounds + 1):
-            agreed = self._agreed(replies)
+            agreed = self._agreed(replies, same)
             if agreed is not None:
                 return Outcome(agreed, [f"agreed_after_round_{round_no}"])
             if round_no == self.rounds:
@@ -177,9 +185,14 @@ TOPOLOGIES = {"single": Single, "pipeline": Pipeline, "orchestrator": Orchestrat
 
 
 def build(name: str, max_tokens: int = 8000, **options: int):
-    """Build a topology by name. Options a topology does not take are ignored."""
+    """Build a topology by name. Options meant for other topologies are ignored;
+    an option that no topology takes is an error, so typos are caught."""
     if name not in TOPOLOGIES:
         raise ValueError(f"unknown topology {name!r}; choose from {sorted(TOPOLOGIES)}")
+    known = {k for c in TOPOLOGIES.values() for k in c.__dataclass_fields__} - {"name", "max_tokens"}
+    unknown = set(options) - known
+    if unknown:
+        raise ValueError(f"unknown topology option(s): {sorted(unknown)}")
     cls = TOPOLOGIES[name]
     accepted = {k: v for k, v in options.items() if k in cls.__dataclass_fields__ and k != "name"}
     return cls(max_tokens=max_tokens, **accepted)
