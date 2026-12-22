@@ -232,3 +232,7 @@ src/topobench/
 
 Mesh and blackboard topologies, tool-using or coding tasks, other model providers,
 prompt-caching-aware costs, and a router that picks a topology per task.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
