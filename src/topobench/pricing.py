@@ -1,6 +1,6 @@
 """List prices in USD per million tokens.
 
-Snapshot of Anthropic first-party API prices, cached 2026-11-03. Check current prices
+Snapshot of Anthropic first-party API prices, checked 2026-12-23. Check current prices
 before publishing numbers; override from the CLI with --price-in / --price-out. Raw
 token counts are stored with every result, so cost can be recomputed later.
 Output tokens include thinking tokens, which are billed as output.
@@ -10,7 +10,9 @@ from __future__ import annotations
 
 PRICES_PER_MTOK: dict[str, tuple[float, float]] = {
     "claude-fable-5-2": (8.00, 40.00),
+    "claude-opus-5-6": (4.00, 20.00),
     "claude-opus-5-5": (4.00, 20.00),
+    "claude-sonnet-5-6": (2.00, 10.00),
     "claude-sonnet-5-5": (2.00, 10.00),
     # Haiku 5.5 price applies to prompts up to 100K tokens; benchmark prompts are far smaller.
     "claude-haiku-5-5": (0.10, 0.50),

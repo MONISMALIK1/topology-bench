@@ -139,7 +139,7 @@ def error_kind(exc: BaseException) -> str:
 class AnthropicModel:
     """Claude through the official SDK. The SDK is imported only when this is built."""
 
-    def __init__(self, model: str = "claude-opus-5-5", effort: str = "medium", timeout: float = 600.0,
+    def __init__(self, model: str = "claude-opus-5-6", effort: str = "medium", timeout: float = 600.0,
                  max_retries: int = 6):
         try:
             import anthropic

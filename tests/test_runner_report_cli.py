@@ -17,6 +17,8 @@ FIELDS = {"topology", "task_id", "repeat", "correct", "answer", "expected", "cal
 class PricingTest(unittest.TestCase):
     def test_price_lookup_and_override(self):
         self.assertEqual(price_for("claude-opus-5-5"), (4.0, 20.0))
+        self.assertEqual(price_for("claude-opus-5-6"), (4.0, 20.0))
+        self.assertEqual(price_for("claude-sonnet-5-6"), (2.0, 10.0))
         self.assertIsNone(price_for("some-unknown-model"))
         self.assertEqual(price_for("some-unknown-model", 1.0, 2.0), (1.0, 2.0))
         self.assertEqual(price_for("claude-opus-5-5", price_in=3.0), (3.0, 20.0))
@@ -182,6 +184,42 @@ class ReportTest(unittest.TestCase):
         self.assertAlmostEqual(paired["p_value"], 0.0625)  # exact McNemar: 2 / 2**5
         self.assertIn("+25pp; 5 better, 0 worse; p=0.0625", report.render(rows))
         self.assertIsNone(report.summarise(rows)["single"]["vs_single"])
+
+    def test_holm_adjustment(self):
+        for got, want in zip(report.holm_adjust([0.04, 0.01, 0.03]), [0.06, 0.03, 0.06]):
+            self.assertAlmostEqual(got, want)
+        self.assertEqual(report.holm_adjust([0.9, 0.6]), [1.0, 1.0])
+        self.assertEqual(report.holm_adjust([]), [])
+
+    def test_correction_can_remove_significance(self):
+        # Six wins, no losses: p = 0.03125 alone, but not after testing three topologies.
+        rows = []
+        for i in range(12):
+            rows.append(row("single", f"t{i}", i < 6))
+            rows.append(row("debate", f"t{i}", True))
+            rows.append(row("pipeline", f"t{i}", i < 6))
+            rows.append(row("orchestrator", f"t{i}", i < 6))
+        paired = report.summarise(rows)["debate"]["vs_single"]
+        self.assertAlmostEqual(paired["p_value"], 0.03125)
+        self.assertAlmostEqual(paired["p_holm"], 0.09375)
+        self.assertIn("p=0.0312, Holm p=0.0938", report.render(rows))
+
+    def test_truncated_runs_are_counted_once_each(self):
+        rows = [row("single", "a", False, stop_reasons=["max_tokens", "max_tokens"]),
+                row("single", "b", True, stop_reasons=["end_turn"])]
+        self.assertEqual(report.summarise(rows)["single"]["truncated"], 1)
+
+    def test_difficulty_table_is_ordered_and_only_shown_when_useful(self):
+        rows = [row("single", d, d != "hard", difficulty=d) for d in ("hard", "easy", "medium")]
+        text = report.render(rows)
+        self.assertLess(text.index("| easy | 1/1 |"), text.index("| medium | 1/1 |"))
+        self.assertLess(text.index("| medium | 1/1 |"), text.index("| hard | 0/1 |"))
+        self.assertNotIn("by difficulty", report.render(rows[:1]))
+
+    def test_main_table_columns_line_up(self):
+        lines = report.render([row("single", "a", True), row("debate", "a", True)]).splitlines()
+        start = next(i for i, line in enumerate(lines) if line.startswith("| Topology"))
+        self.assertEqual({line.count("|") for line in lines[start:start + 4]}, {16})
 
     def test_sign_test_values(self):
         self.assertAlmostEqual(report.sign_test_p(4, 0), 0.125)

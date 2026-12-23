@@ -5,7 +5,9 @@ so the interval treats each task as one trial (successes = sum of per-task succe
 
 The "vs single" column is a paired test on the tasks both topologies ran: an exact
 sign test (McNemar) when each task ran once, and a sign-flip permutation test on the
-per-task differences when tasks were repeated.
+per-task differences when tasks were repeated. Testing several topologies against the
+same baseline gives several chances of a false positive, so the Holm-adjusted p-value
+is reported next to the raw one.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ from typing import Any, Callable, Iterable
 Z_95 = 1.959964
 EXACT_PERMUTATION_LIMIT = 16  # up to 2**16 sign assignments are enumerated exactly
 PERMUTATION_SAMPLES = 20000
+DIFFICULTY_ORDER = {"easy": 0, "medium": 1, "hard": 2}
 Record = dict[str, Any]
 
 
@@ -63,6 +66,16 @@ def sign_flip_p(diffs: list[float], seed: int = 0) -> float:
     hits = sum(abs(sum(d if rng.random() < 0.5 else -d for d in nonzero)) >= observed
                for _ in range(PERMUTATION_SAMPLES))
     return (hits + 1) / (PERMUTATION_SAMPLES + 1)
+
+
+def holm_adjust(p_values: list[float]) -> list[float]:
+    """Holm step-down adjusted p-values, in the input order. Controls the family-wise error rate."""
+    adjusted = [0.0] * len(p_values)
+    running = 0.0
+    for rank, i in enumerate(sorted(range(len(p_values)), key=p_values.__getitem__)):
+        running = max(running, min(1.0, (len(p_values) - rank) * p_values[i]))
+        adjusted[i] = running
+    return adjusted
 
 
 def group_by(records: Iterable[Record], key: Callable[[Record], Any]) -> dict[Any, list[Record]]:
@@ -147,6 +160,7 @@ def summarise(records: list[Record]) -> dict[str, dict[str, Any]]:
             "errors": sum(1 for r in rows if r.get("error")),
             "infra_errors": infra,
             "refusals": sum(1 for r in rows if r.get("refused")),
+            "truncated": sum(1 for r in rows if "max_tokens" in (r.get("stop_reasons") or [])),
             "vs_single": paired,
             "mean_cost_usd": None if total_cost is None else total_cost / n,
             "cost_per_correct_usd": None if total_cost is None or wins == 0 else total_cost / wins,
@@ -156,6 +170,9 @@ def summarise(records: list[Record]) -> dict[str, dict[str, Any]]:
             "mean_calls": statistics.fmean(r["calls"] for r in rows),
             "mean_tokens": statistics.fmean(r["input_tokens"] + r["output_tokens"] for r in rows),
         }
+    compared = [s["vs_single"] for s in table.values() if s["vs_single"] is not None]
+    for paired, p_holm in zip(compared, holm_adjust([c["p_value"] for c in compared])):
+        paired["p_holm"] = p_holm
     return dict(sorted(table.items()))
 
 
@@ -171,7 +188,21 @@ def _paired(value: dict[str, Any] | None) -> str:
     if value is None:
         return "-"
     return (f"{value['mean_diff'] * 100:+.0f}pp; {value['better']} better, {value['worse']} worse; "
-            f"p={value['p_value']:.3g}")
+            f"p={value['p_value']:.3g}, Holm p={value['p_holm']:.3g}")
+
+
+def _breakdown(records: list[Record], names: list[str], field: str, values: list[str]) -> list[str]:
+    """A markdown table of correct/total per topology, one row per value of `field`."""
+    cells = group_by(records, lambda r: (r[field], r["topology"]))
+    lines = ["", f"## Success rate by {'task family' if field == 'family' else field}", "",
+             f"| {field.capitalize()} | " + " | ".join(names) + " |", "|---|" + "---|" * len(names)]
+    for value in values:
+        row = []
+        for name in names:
+            rows = cells.get((value, name), [])
+            row.append(f"{sum(bool(r['correct']) for r in rows)}/{len(rows)}" if rows else "-")
+        lines.append(f"| {value} | " + " | ".join(row) + " |")
+    return lines
 
 
 def render(records: list[Record]) -> str:
@@ -183,32 +214,28 @@ def render(records: list[Record]) -> str:
              "", f"{len(records)} runs.", ""]
     lines += [
         "| Topology | Runs | Success | 95% CI | vs single (paired test) | Success excl. infra errors | "
-        "Errors (infra) | Refusals | Mean cost | Cost per correct | Mean time | Median time | Calls | Tokens |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "Errors (infra) | Refusals | Truncated | Mean cost | Cost per correct | Mean time | Median time | Calls | Tokens |",
+        "|" + "---|" * 15,
     ]
     for name, s in summary.items():
         lines.append(
             f"| {name} | {s['n']} | {s['success_rate']:.0%} ({s['correct']}/{s['n']}) | "
             f"{s['ci_low']:.0%}-{s['ci_high']:.0%} | {_paired(s['vs_single'])} | {_pct(s['success_excl_infra'])} | "
-            f"{s['errors']} ({s['infra_errors']}) | {s['refusals']} | "
+            f"{s['errors']} ({s['infra_errors']}) | {s['refusals']} | {s['truncated']} | "
             f"{_money(s['mean_cost_usd'])} | {_money(s['cost_per_correct_usd'])} | "
             f"{s['mean_wall_s']:.2f}s | {s['median_wall_s']:.2f}s | {s['mean_calls']:.1f} | {s['mean_tokens']:.0f} |"
         )
     methods = sorted({s["ci_method"] for s in summary.values()})
     names = list(summary)
-    cells = group_by(records, lambda r: (r["family"], r["topology"]))
-    lines += ["", "## Success rate by task family", "", "| Family | " + " | ".join(names) + " |",
-              "|---|" + "---|" * len(names)]
-    for family in sorted({r["family"] for r in records}):
-        row = []
-        for name in names:
-            rows = cells.get((family, name), [])
-            row.append(f"{sum(bool(r['correct']) for r in rows)}/{len(rows)}" if rows else "-")
-        lines.append(f"| {family} | " + " | ".join(row) + " |")
+    lines += _breakdown(records, names, "family", sorted({r["family"] for r in records}))
+    levels = {r["difficulty"] for r in records if r.get("difficulty")}
+    if len(levels) > 1 and all(r.get("difficulty") for r in records):
+        lines += _breakdown(records, names, "difficulty",
+                            sorted(levels, key=lambda d: (DIFFICULTY_ORDER.get(d, len(DIFFICULTY_ORDER)), d)))
     lines += [
         "",
         f"Intervals: {', '.join(methods)}. To tell whether a topology differs from single, read the "
-        "paired 'vs single' column: 'better' and 'worse' count tasks, and a p-value of 0.05 or more "
+        "paired 'vs single' column: 'better' and 'worse' count tasks, and a Holm p-value of 0.05 or more "
         "means this run shows no difference. Overlapping intervals alone are not a test.",
         "",
     ]

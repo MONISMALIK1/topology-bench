@@ -1,5 +1,7 @@
 # topology-bench
 
+[![tests](https://github.com/MONISMALIK1/topology-bench/actions/workflows/tests.yml/badge.svg)](https://github.com/MONISMALIK1/topology-bench/actions/workflows/tests.yml)
+
 Does wiring several agents together actually beat one agent, once you count the cost?
 
 `topobench` runs the **same tasks** through four multi-agent **topologies**, using the
@@ -55,7 +57,7 @@ ant auth login      # browser sign-in to the Claude Console; or set ANTHROPIC_AP
 Then run a small batch and look at it before scaling up:
 
 ```bash
-topobench run --model claude-opus-5-5 --effort medium \
+topobench run --model claude-opus-5-6 --effort medium \
   --per-family 1 --repeats 1 --max-cost 2.00 --out results/opus-small.jsonl
 topobench report results/opus-small.jsonl --out results/opus-small.md
 ```
@@ -64,7 +66,7 @@ topobench report results/opus-small.jsonl --out results/opus-small.md
 starting once the spend reaches the cap. Tasks already running finish on every
 topology, so the total can go over the cap by up to `--concurrency` tasks. Each task
 runs on all four topologies, up to 16 calls in total. At the default cap of 8,000
-output tokens per call, one task can cost up to about $2.60 on Opus 5.5, so with
+output tokens per call, one task can cost up to about $2.60 on Opus 5.6, so with
 `--concurrency 4` the overshoot can reach about $10 in the worst case. Most tasks cost
 far less. Start small. The first line printed tells you
 how many runs are planned.
@@ -79,7 +81,7 @@ Useful options:
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--model` | `fake` | `fake`, or a Claude model id (`claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-fable-5-2`) |
+| `--model` | `fake` | `fake`, or a Claude model id (`claude-opus-5-6`, `claude-sonnet-5-6`, `claude-haiku-5-5`, `claude-fable-5-2`, or the earlier `claude-opus-5-5` and `claude-sonnet-5-5`) |
 | `--effort` | `medium` | `low`, `medium`, `high`, `xhigh` or `max`, sent on every call |
 | `--topologies` | all four | comma-separated subset |
 | `--repeats` | `1` | runs per task and topology; repeats measure run-to-run variation, more tasks narrow the intervals more |
@@ -143,7 +145,7 @@ harder tasks of your own.
 ## Reading the report
 
 ```
-| Topology | Runs | Success | 95% CI | vs single (paired, 95% CI) | Success excl. infra errors | Errors (infra) | Refusals | Mean cost | Cost per correct | Mean time | Median time | Calls | Tokens |
+| Topology | Runs | Success | 95% CI | vs single (paired test) | Success excl. infra errors | Errors (infra) | Refusals | Truncated | Mean cost | Cost per correct | Mean time | Median time | Calls | Tokens |
 ```
 
 - **Success**: the share of runs with the correct final answer. Errors and refusals
@@ -154,24 +156,27 @@ harder tasks of your own.
   one would make the interval look narrower than it is.
 - **vs single**: a paired comparison with `single` on the tasks both ran. It shows the
   difference in success rate in percentage points, how many tasks this topology did
-  better and worse on, and a p-value. With one run per task the p-value comes from an
+  better and worse on, a p-value, and the same p-value after Holm correction. With one run per task the p-value comes from an
   exact sign test (McNemar's exact test). With repeats it comes from a sign-flip
   permutation test on the per-task differences, which is exact up to 16 differing tasks
   and seeded Monte Carlo beyond that.
-  **This is the column to use when asking "is this topology better?"** A p-value of
-  0.05 or more means this run shows no difference. For example, winning 5 tasks and
-  losing none gives p = 0.0625: not enough evidence yet. Overlapping success intervals
+  **This is the column to use when asking "is this topology better?"** Three topologies
+  tested against one baseline have three chances of a false positive, so judge by the
+  Holm p-value, which corrects for that. A value of 0.05 or more means this run shows no difference. For example, winning 5 tasks and
+  losing none gives p = 0.0625 before correction: not enough evidence yet. Overlapping success intervals
   alone are not a test.
 - **Success excl. infra errors**: the success rate leaving out runs that failed because
   of the API or the network (rate limits, server errors and overload, timeouts) rather
   than the topology. Multi-call topologies hit these more often, so compare both
   numbers. Each topology drops its own failed runs here. The paired column does not
   drop them, so it compares every shared task.
+- **Truncated**: runs where at least one call hit `--max-tokens`. Its answer may be cut
+  off, so if this is not 0, raise the limit before drawing conclusions.
 - **Cost per correct**: total cost divided by correct answers. This is usually the
   cost number to compare.
 - **Median time** is reported because a few rate-limited calls can skew the mean.
 
-A second table breaks success down by task family.
+Further tables break success down by task family and by difficulty.
 
 Raw results are JSONL, one record per run. Each record holds:
 - the tokens, stop reasons and calls (including calls that failed)
@@ -201,8 +206,8 @@ or limits.
   same task whatever `--per-family` or `--families` you choose.
 - **No silent model switching.** Server-side refusal fallbacks are not used, because
   they would answer with a different model. A refusal is recorded as a refusal.
-- **List prices.** Prices come from a snapshot of Anthropic's list prices (cached
-  2026-11-03), in `src/topobench/pricing.py`. Prompt caching and batch discounts are
+- **List prices.** Prices come from a snapshot of Anthropic's list prices (checked
+  2026-12-23), in `src/topobench/pricing.py`. Prompt caching and batch discounts are
   not modelled, so costs for multi-call topologies are upper bounds. Raw token counts
   are stored, so cost can be recomputed at any price.
 - **Retries before failure.** The Claude client retries transient API errors up to 6

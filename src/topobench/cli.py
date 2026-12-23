@@ -43,7 +43,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_run = sub.add_parser("run", help="run topologies on the suite and write JSONL results")
     _add_suite_args(p_run)
-    p_run.add_argument("--model", default="fake", help="'fake' (offline) or a Claude model id, e.g. claude-opus-5-5")
+    p_run.add_argument("--model", default="fake", help="'fake' (offline) or a Claude model id, e.g. claude-opus-5-6")
     p_run.add_argument("--effort", default="medium", choices=["low", "medium", "high", "xhigh", "max"])
     p_run.add_argument("--topologies", default=",".join(topologies.TOPOLOGIES))
     p_run.add_argument("--repeats", type=int, default=1)
