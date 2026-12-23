@@ -119,7 +119,8 @@ def _corrupt(answer: str) -> str:
 # Errors that will hit every remaining run the same way: stop the benchmark instead.
 # BadRequestError (400) is here because it almost always means a bad setting, such as an
 # invalid --max-tokens or effort for the model; benchmark prompts are far below any limit.
-FATAL_ERRORS = {"AuthenticationError", "PermissionDeniedError", "NotFoundError", "BadRequestError"}
+FATAL_ERRORS = {"MissingCredentialsError", "AuthenticationError", "PermissionDeniedError", "NotFoundError",
+                "BadRequestError"}
 
 # Transient failures that are not the topology's fault (after the SDK's retries ran out).
 TRANSIENT_ERRORS = {"RateLimitError", "InternalServerError", "OverloadedError", "ServiceUnavailableError",
@@ -134,6 +135,10 @@ def error_kind(exc: BaseException) -> str:
     if isinstance(status, int) and status >= 500:
         return "infrastructure"
     return "internal"
+
+
+class MissingCredentialsError(RuntimeError):
+    """No API key or sign-in was found, so no call can succeed."""
 
 
 class AnthropicModel:
@@ -155,15 +160,22 @@ class AnthropicModel:
         self._client = anthropic.Anthropic(timeout=timeout, max_retries=max_retries)
 
     def complete(self, system: str, prompt: str, max_tokens: int) -> Completion:
-        response = self._client.messages.create(
-            model=self.name,
-            max_tokens=max_tokens,
-            system=system,
-            messages=[{"role": "user", "content": prompt}],
-            # Set explicitly: defaults differ between models, and the benchmark
-            # must record what it ran with.
-            output_config={"effort": self._effort},
-        )
+        try:
+            response = self._client.messages.create(
+                model=self.name,
+                max_tokens=max_tokens,
+                system=system,
+                messages=[{"role": "user", "content": prompt}],
+                # Set explicitly: defaults differ between models, and the benchmark
+                # must record what it ran with.
+                output_config={"effort": self._effort},
+            )
+        except TypeError as exc:
+            # The SDK reports missing credentials as a plain TypeError on the first call.
+            if "authentication method" not in str(exc):
+                raise
+            raise MissingCredentialsError("no Claude API credentials found; set ANTHROPIC_API_KEY "
+                                          "or run `ant auth login`") from exc
         text = "".join(block.text for block in response.content if block.type == "text")
         return Completion(
             text=text,

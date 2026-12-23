@@ -71,8 +71,8 @@ output tokens per call, one task can cost up to about $2.60 on Opus 5.6, so with
 far less. Start small. The first line printed tells you
 how many runs are planned.
 
-An existing results file is never overwritten unless you pass `--force`. If the API
-rejects your credentials, permissions, model name or a setting (a 400 such as an
+An existing results file is never overwritten unless you pass `--force`. If no
+credentials are found, or the API rejects your credentials, permissions, model name or a setting (a 400 such as an
 invalid `--max-tokens`), the run stops at the first such error instead of filling the
 file with failures. Every record is written as soon as its run finishes, so stopping
 a run loses nothing already paid for.

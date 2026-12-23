@@ -121,7 +121,11 @@ def run_benchmark(
                 if stop:
                     summary.skipped += len(order)
                     return
-            for name in order:  # one task's topologies run one after another
+            for done, name in enumerate(order):  # one task's topologies run one after another
+                with lock:
+                    if summary.fatal_error is not None:
+                        summary.skipped += len(order) - done
+                        return
                 record = {**(meta or {}), "repeat": repeat, **run_one(model, task, built[name], prices)}
                 with lock:  # written as soon as it exists, so a killed run loses nothing it paid for
                     summary.spent_usd += record["cost_usd"] or 0.0

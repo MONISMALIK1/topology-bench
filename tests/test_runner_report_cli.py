@@ -95,6 +95,18 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(summary.skipped, len(self.suite) - 1)
         self.assertIn("AuthenticationError", summary.fatal_error)
 
+    def test_fatal_error_stops_the_other_topologies_of_the_same_task(self):
+        class NotFoundError(Exception):
+            pass
+
+        def fail(system, prompt):
+            raise NotFoundError("no such model")
+
+        names = ["single", "pipeline", "debate"]
+        summary = runner.run_benchmark(ScriptedModel(fail), self.suite, names, self.out, concurrency=1, prices=(0, 0))
+        self.assertEqual(len(summary.records), 1)
+        self.assertEqual(summary.skipped, len(self.suite) * len(names) - 1)
+
     def test_cost_cap_covers_every_topology_for_the_same_tasks(self):
         model = ScriptedModel(lambda s, p: "<answer>1</answer>")
         names = ["single", "pipeline", "orchestrator", "debate"]
@@ -328,6 +340,20 @@ class AnthropicModelTest(unittest.TestCase):
         self.assertEqual(kwargs["model"], "claude-opus-5-5")
         self.assertEqual(kwargs["messages"], [{"role": "user", "content": "hi"}])
         self.assertEqual(completion, Completion("<answer>3</answer>", 12, 34, "end_turn"))
+
+    def test_missing_credentials_are_fatal_but_other_type_errors_pass_through(self):
+        from topobench.models import FATAL_ERRORS, AnthropicModel, MissingCredentialsError
+        fake_sdk = mock.MagicMock()
+        create = fake_sdk.Anthropic.return_value.messages.create
+        with mock.patch.dict("sys.modules", {"anthropic": fake_sdk}):
+            model = AnthropicModel("claude-opus-5-6")
+            create.side_effect = TypeError("Could not resolve authentication method. Expected one of api_key")
+            with self.assertRaisesRegex(MissingCredentialsError, "ANTHROPIC_API_KEY"):
+                model.complete("sys", "hi", 100)
+            create.side_effect = TypeError("unexpected keyword argument")
+            with self.assertRaisesRegex(TypeError, "unexpected keyword"):
+                model.complete("sys", "hi", 100)
+        self.assertIn("MissingCredentialsError", FATAL_ERRORS)
 
 
 if __name__ == "__main__":
